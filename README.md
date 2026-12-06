@@ -4,13 +4,20 @@ Watch a StreamInfra live channel + chat in Flutter. ~3s latency.
 
 ## Install
 
+Add to your `pubspec.yaml`:
+
 ```yaml
 dependencies:
   streaminfra:
-    git: https://github.com/yourorg/streaminfra.git
-      path: sdk-flutter
+    git: https://github.com/ApiXDoc/streaminfra-flutter.git
   media_kit: ^1.1.10          # recommended player (handles live webm)
   media_kit_video: ^1.2.4
+```
+
+Or via CLI:
+
+```bash
+flutter pub add 'streaminfra:{"git":"https://github.com/ApiXDoc/streaminfra-flutter.git"}'
 ```
 
 ## Usage

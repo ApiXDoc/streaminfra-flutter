@@ -1,7 +1,7 @@
 name: streaminfra
 description: Live video + chat client for StreamInfra. Watch streams and chat with 3 lines.
 version: 0.1.0
-homepage: https://github.com/streaminfra/streaminfra-flutter
+homepage: https://github.com/ApiXDoc/streaminfra-flutter
 
 environment:
   sdk: ">=3.0.0 <4.0.0"
