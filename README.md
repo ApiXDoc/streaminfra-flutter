@@ -1,0 +1,46 @@
+# streaminfra (Flutter SDK)
+
+Watch a StreamInfra live channel + chat in Flutter. ~3s latency.
+
+## Install
+
+```yaml
+dependencies:
+  streaminfra:
+    git: https://github.com/yourorg/streaminfra.git
+      path: sdk-flutter
+  media_kit: ^1.1.10          # recommended player (handles live webm)
+  media_kit_video: ^1.2.4
+```
+
+## Usage
+
+```dart
+import 'package:streaminfra/streaminfra.dart';
+import 'package:media_kit/media_kit.dart';
+
+final room = StreamInfraRoom(
+  streamUrl: 'https://YOUR-WORKER/stream/TENANT_ID/CHANNEL_ID',
+  chatUrl:   'wss://YOUR-WORKER/chat/TENANT_ID/CHANNEL_ID',
+);
+
+// video — feed the endless WebM stream to media_kit
+final player = Player();
+await player.open(Media(room.streamUrl), play: true);
+
+// chat + presence
+room.connect();
+room.messages.listen((m) => print('${m.user}: ${m.text}'));
+room.viewers.listen((n) => print('$n watching'));
+room.live.listen((live) => print(live ? 'LIVE' : 'ended'));
+room.sendChat('hello!', user: 'mike');
+```
+
+Get `streamUrl` / `chatUrl` from your dashboard → channel → keys, or the
+`POST /v1/channels` API response (`httpStreamUrl` — swap `https`→`wss` for chat
+path `/chat/`).
+
+## Broadcasting
+
+v1 is viewer + chat only. Mobile broadcasting (camera → chunked upload)
+ships in v2 via native muxers — broadcast from the web SDK today.
