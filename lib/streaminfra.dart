@@ -26,6 +26,13 @@ class ChatMessage {
   ChatMessage({required this.user, required this.text, required this.ts});
 }
 
+/// A presence entry from the realtime bus.
+class RosterUser {
+  final String id;
+  final String user;
+  RosterUser({required this.id, required this.user});
+}
+
 class StreamInfraRoom {
   /// GET endpoint that returns the endless WebM live stream.
   /// Feed to media_kit: `player.open(Media(room.streamUrl))`.
@@ -40,7 +47,15 @@ class StreamInfraRoom {
   final _viewers = StreamController<int>.broadcast();
   final _live = StreamController<bool>.broadcast();
   final _history = StreamController<List<ChatMessage>>.broadcast();
+  final _events = StreamController<Map<String, dynamic>>.broadcast();
   bool _closed = false;
+  String _user = 'anon';
+
+  /// Your client id (set after connect).
+  String? clientId;
+
+  /// Current presence roster — updated by join/leave events.
+  final List<RosterUser> users = [];
 
   StreamInfraRoom({required this.streamUrl, required this.chatUrl});
 
@@ -56,10 +71,22 @@ class StreamInfraRoom {
   /// Recent chat history (fires once on connect).
   Stream<List<ChatMessage>> get history => _history.stream;
 
+  /// Generic realtime events: join, leave, dm, and any custom type your
+  /// app sends via sendEvent (typing, gifts, game state…).
+  Stream<Map<String, dynamic>> get events => _events.stream;
+
   /// Connect to chat + presence. Safe to call once; auto-reconnects.
-  void connect() {
+  /// [user] is your display name — other clients see it in their roster.
+  void connect({String user = 'anon'}) {
+    _user = user;
+    _open();
+  }
+
+  void _open() {
     if (_closed) return;
-    _ws = WebSocketChannel.connect(Uri.parse(chatUrl));
+    final sep = chatUrl.contains('?') ? '&' : '?'; // private urls carry ?exp&sig
+    _ws = WebSocketChannel.connect(
+        Uri.parse('$chatUrl${sep}user=${Uri.encodeComponent(_user)}'));
     _sub = _ws!.stream.listen(
       _onData,
       onDone: _reconnect,
@@ -68,11 +95,16 @@ class StreamInfraRoom {
   }
 
   void _onData(dynamic raw) {
-    final m = jsonDecode(raw as String);
+    final m = jsonDecode(raw as String) as Map<String, dynamic>;
     switch (m['type']) {
       case 'hello':
+        clientId = m['id'];
         _live.add(m['live'] == true);
         _viewers.add(m['viewers'] ?? 0);
+        users.clear();
+        for (final u in (m['users'] as List? ?? [])) {
+          users.add(RosterUser(id: u['id'] ?? '', user: u['user'] ?? 'anon'));
+        }
         _history.add((m['history'] as List? ?? [])
             .map((c) => ChatMessage(
                 user: c['user'] ?? 'anon',
@@ -88,18 +120,37 @@ class StreamInfraRoom {
         _live.add(true);
       case 'end':
         _live.add(false);
+      case 'join':
+        users.add(RosterUser(id: m['id'] ?? '', user: m['user'] ?? 'anon'));
+        _events.add(m);
+      case 'leave':
+        users.removeWhere((u) => u.id == m['id']);
+        _events.add(m);
+      default:
+        // dm + every custom event type fans out here
+        _events.add(m);
     }
   }
 
   void _reconnect() {
     if (_closed) return;
-    Future.delayed(const Duration(seconds: 2), connect);
+    Future.delayed(const Duration(seconds: 2), _open);
   }
 
   /// Send a chat message.
   void sendChat(String text, {String user = 'anon'}) {
     _ws?.sink.add(jsonEncode({'type': 'chat', 'user': user, 'text': text}));
   }
+
+  /// Broadcast a custom event — everyone receives it on [events] with
+  /// `from` (your clientId) + `ts` added. Any type ≤32 chars.
+  void sendEvent(String type, [Map<String, dynamic> data = const {}]) {
+    _ws?.sink.add(jsonEncode({'type': type, ...data}));
+  }
+
+  /// Private message to one client id (see [users] roster).
+  void sendDM(String to, [Map<String, dynamic> data = const {}]) =>
+      sendEvent('dm', {'to': to, ...data});
 
   Future<void> dispose() async {
     _closed = true;
@@ -109,5 +160,6 @@ class StreamInfraRoom {
     await _viewers.close();
     await _live.close();
     await _history.close();
+    await _events.close();
   }
 }
