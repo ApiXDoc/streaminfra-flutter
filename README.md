@@ -51,3 +51,16 @@ path `/chat/`).
 
 v1 is viewer + chat only. Mobile broadcasting (camera → chunked upload)
 ships in v2 via native muxers — broadcast from the web SDK today.
+
+## Realtime bus (presence · DMs · custom events)
+
+```dart
+room.connect(user: 'riya');                 // named presence
+room.events.listen((m) {                    // join / leave / dm / custom
+  if (m['type'] == 'gift') renderGift(m);
+});
+room.users;                                 // List<RosterUser> roster
+room.clientId;                              // your id
+room.sendEvent('typing');                   // any custom type ≤32 chars
+room.sendDM(otherClientId, {'text': 'hi'}); // private message
+```
