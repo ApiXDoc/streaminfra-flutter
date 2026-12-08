@@ -1,0 +1,480 @@
+package com.streaminfra.sdk
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaFormat
+import android.media.MediaRecorder
+import android.util.Log
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.Preview
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LifecycleRegistry
+import io.flutter.plugin.common.MethodCall
+import io.flutter.plugin.common.MethodChannel
+import io.flutter.plugin.platform.PlatformView
+import io.flutter.plugin.platform.PlatformViewFactory
+import io.flutter.plugin.common.StandardMessageCodec
+import java.io.DataOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.nio.ByteBuffer
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+
+private const val TAG = "StreamInfraCast"
+private const val TIMESLICE_MS = 3000L
+private const val SAMPLE_RATE = 44100
+
+/**
+ * Camera + mic → MediaCodec (H.264/AAC) → EBML muxer → POST /ingest?seq=N.
+ * The phone emits WebM chunks directly to StreamInfra — no RTC SDK, no relay.
+ *
+ * MethodChannel 'streaminfra/broadcaster':
+ *   start({url, front, width, height, fps, videoBps, audioBps}) → starts
+ *   stop()  → flush tail, DELETE the stream, release everything
+ *   switchCamera()
+ *   stats() → {seq, queuedMs}
+ *
+ * PlatformView 'streaminfra_preview' → camera preview (CameraX PreviewView).
+ */
+class StreamInfraBroadcaster(private val context: Context) {
+
+    // ── public state ────────────────────────────────────────────────────────
+    @Volatile var running = false; private set
+    @Volatile var front = true; private set
+    var previewView: PreviewView? = null   // attached by the PlatformView
+        set(v) { field = v; if (running) bindCamera() }  // rebind to attach surface
+    private var previewUseCase: androidx.camera.core.Preview? = null
+
+    /// PlatformView attached after the camera bound — feed it the surface.
+    fun attachPreviewSurface(v: PreviewView) {
+        previewView = v
+        previewUseCase?.setSurfaceProvider(v.surfaceProvider)
+    }
+    private var ingestUrl = ""
+    private var width = 1280; private var height = 720
+    private var fps = 30; private var vbps = 2_500_000; private var abps = 96_000
+
+    // ── internals ────────────────────────────────────────────────────────────
+    private val lifecycle = BroadcasterLifecycle()
+    private var cameraProvider: ProcessCameraProvider? = null
+    private var videoCodec: MediaCodec? = null
+    private var audioCodec: MediaCodec? = null
+    private var audioRecord: AudioRecord? = null
+    private val io = Executors.newSingleThreadExecutor()
+    private val captureExec = Executors.newFixedThreadPool(2)
+
+    // mux queue: (track, ptsUs, keyframe, avccPayload)
+    private val blocks = ArrayBlockingQueue<Ebml.Block>(4096)
+    private var sps: ByteArray? = null
+    private var pps: ByteArray? = null
+    private var aacConfig: ByteArray? = null
+    private var seq = 0L
+    private var startMs = 0L
+    private var muxThread: Thread? = null
+    private var audioThread: Thread? = null
+
+    private class BroadcasterLifecycle : LifecycleOwner {
+        private val registry = LifecycleRegistry(this)
+        override val lifecycle: Lifecycle get() = registry
+        fun start() { registry.currentState = Lifecycle.State.RESUMED }
+        fun stop() { registry.currentState = Lifecycle.State.DESTROYED }
+    }
+
+    // ═══ control ═══════════════════════════════════════════════════════════
+
+    fun start(args: Map<String, Any?>, cb: (ok: Boolean, err: String?) -> Unit) {
+        if (running) { cb(true, null); return }
+        ingestUrl = (args["url"] as? String) ?: run { cb(false, "url required"); return }
+        width = (args["width"] as? Number)?.toInt() ?: 1280
+        height = (args["height"] as? Number)?.toInt() ?: 720
+        fps = (args["fps"] as? Number)?.toInt() ?: 30
+        vbps = (args["videoBps"] as? Number)?.toInt() ?: 2_500_000
+        abps = (args["audioBps"] as? Number)?.toInt() ?: 96_000
+        front = (args["front"] as? Boolean) ?: true
+        seq = 0; sps = null; pps = null; aacConfig = null
+        blocks.clear()
+        lifecycle.start()
+        running = true
+        startMs = System.nanoTime() / 1_000_000
+
+        try {
+            initAudio()
+            bindCamera()
+            startMuxer()
+            cb(true, null)
+        } catch (e: Exception) {
+            Log.e(TAG, "start failed", e)
+            stopInternal(delete = false)
+            cb(false, e.message)
+        }
+    }
+
+    fun stop(delete: Boolean = true) = stopInternal(delete)
+
+    fun switchCamera() {
+        front = !front
+        bindCamera()
+    }
+
+    @Volatile var audioEnabled = true; private set
+    fun setAudioEnabled(on: Boolean) { audioEnabled = on } // samples discarded in the read loop
+
+    @Volatile var videoEnabled = true; private set
+    fun setVideoEnabled(on: Boolean) {
+        videoEnabled = on
+        // bind/unbind just the analyzer — preview keeps running for fast resume
+        bindCamera()
+    }
+
+    fun stats() = mapOf("seq" to seq, "queued" to blocks.size, "running" to running)
+
+    // ═══ camera ════════════════════════════════════════════════════════════
+
+    @SuppressLint("UnsafeOptInUsageError")
+    private fun bindCamera() {
+        val providerFuture = ProcessCameraProvider.getInstance(context)
+        cameraProvider = providerFuture.get()
+        val provider = cameraProvider ?: return
+        provider.unbindAll()
+
+        val selector = CameraSelector.Builder()
+            .requireLensFacing(if (front) CameraSelector.LENS_FACING_FRONT else CameraSelector.LENS_FACING_BACK)
+            .build()
+
+        val preview = Preview.Builder().build().also { p ->
+            previewView?.let { p.setSurfaceProvider(it.surfaceProvider) }
+        }
+        previewUseCase = preview
+
+        val analysis = ImageAnalysis.Builder()
+            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+            .setTargetResolution(android.util.Size(width, height))
+            .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
+            .build()
+        analysis.setAnalyzer(captureExec) { image ->
+            feedVideo(image)
+            image.close()
+        }
+
+        if (videoEnabled) {
+            provider.bindToLifecycle(lifecycle, selector, preview, analysis)
+        } else {
+            provider.bindToLifecycle(lifecycle, selector, preview)
+        }
+    }
+
+    @Volatile private var videoBaseNs = -1L
+
+    private fun feedVideo(image: androidx.camera.core.ImageProxy) {
+        // CameraX picks the closest supported size — configure the codec to
+        // the frame's actual resolution, lazily on first frame.
+        if (videoCodec == null) {
+            synchronized(this) {
+                if (videoCodec == null) initVideo(image.width, image.height)
+            }
+        }
+        val codec = videoCodec ?: return
+        try {
+            if (videoBaseNs < 0) videoBaseNs = image.imageInfo.timestamp
+            val idx = codec.dequeueInputBuffer(0)
+            if (idx < 0) return
+            val buf = codec.getInputBuffer(idx) ?: return
+            buf.clear()
+            // YUV_420_888 → I420 into the codec input buffer
+            val y = image.planes[0]; val u = image.planes[1]; val v = image.planes[2]
+            copyPlane(y, buf, width, height)
+            copyPlane(u, buf, width / 2, height / 2)
+            copyPlane(v, buf, width / 2, height / 2)
+            val ptsUs = (image.imageInfo.timestamp - videoBaseNs) / 1000
+            codec.queueInputBuffer(idx, 0, buf.remaining(), ptsUs, 0)
+            drainVideo(codec)
+        } catch (_: Exception) {}
+    }
+
+    private val videoInfo = MediaCodec.BufferInfo()
+
+    private fun drainVideo(codec: MediaCodec) {
+        while (true) {
+            val outIdx = codec.dequeueOutputBuffer(videoInfo, 0)
+            when {
+                outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                    codec.outputFormat.getByteBuffer("csd-0")?.let {
+                        sps = ByteArray(it.remaining()).also(it::get)
+                    }
+                    codec.outputFormat.getByteBuffer("csd-1")?.let {
+                        pps = ByteArray(it.remaining()).also(it::get)
+                    }
+                }
+                outIdx >= 0 -> {
+                    val buf = codec.getOutputBuffer(outIdx)
+                    if (buf != null && videoInfo.size > 0) {
+                        val raw = ByteArray(videoInfo.size).also { buf.get(it) }
+                        val spsArr = arrayOfNulls<ByteArray>(1); val ppsArr = arrayOfNulls<ByteArray>(1)
+                        val avcc = Ebml.annexBToAvcc(raw, spsArr, ppsArr)
+                        spsArr[0]?.let { sps = it }; ppsArr[0]?.let { pps = it }
+                        if (avcc.isNotEmpty()) {
+                            blocks.offer(Ebml.Block(1, videoInfo.presentationTimeUs,
+                                (videoInfo.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0, avcc))
+                        }
+                    }
+                    codec.releaseOutputBuffer(outIdx, false)
+                }
+                else -> return
+            }
+        }
+    }
+
+    private fun copyPlane(plane: androidx.camera.core.ImageProxy.PlaneProxy,
+                          out: ByteBuffer, w: Int, h: Int) {
+        val src = plane.buffer.duplicate()
+        val rowStride = plane.rowStride; val pixStride = plane.pixelStride
+        if (pixStride == 1) {
+            val row = ByteArray(rowStride.coerceAtMost(8192))
+            for (r in 0 until h) {
+                src.position(r * rowStride)
+                src.get(row, 0, rowStride.coerceAtMost(src.remaining()))
+                out.put(row, 0, w)
+            }
+        } else {
+            // semi-planar UV — deinterleave (pixel-strided read)
+            for (r in 0 until h) {
+                var pos = r * rowStride
+                repeat(w) { out.put(src.get(pos)); pos += pixStride }
+            }
+        }
+    }
+
+    // ═══ encoders ══════════════════════════════════════════════════════════
+
+    private fun initVideo(w: Int, h: Int) {
+        width = w; height = h
+        val fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
+            setInteger(MediaFormat.KEY_COLOR_FORMAT,
+                MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
+            setInteger(MediaFormat.KEY_BIT_RATE, vbps)
+            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, (TIMESLICE_MS / 1000).toInt())
+        }
+        // Synchronous mode — feedVideo queues YUV input and drains output
+        // itself (async callback + dequeueInputBuffer is illegal).
+        videoCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC).apply {
+            configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            start()
+        }
+    }
+
+    private fun initAudio() {
+        val fmt = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, SAMPLE_RATE, 1).apply {
+            setInteger(MediaFormat.KEY_BIT_RATE, abps)
+            setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+            setInteger(MediaFormat.KEY_CHANNEL_COUNT, 1)
+        }
+        // Synchronous mode — the audio thread queues PCM input and drains
+        // encoded output itself (async callback + dequeueInputBuffer is illegal).
+        audioCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC).apply {
+            configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            start()
+        }
+
+        // AudioRecord → PCM → codec input
+        val minBuf = AudioRecord.getMinBufferSize(SAMPLE_RATE,
+            AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        @SuppressLint("MissingPermission")
+        audioRecord = AudioRecord(MediaRecorder.AudioSource.MIC, SAMPLE_RATE,
+            AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, minBuf * 2)
+        audioRecord?.startRecording()
+        audioThread = Thread {
+            val pcm = ByteArray(2048)
+            var framesRead = 0L
+            val info = MediaCodec.BufferInfo()
+            while (running) {
+                val n = audioRecord?.read(pcm, 0, pcm.size) ?: break
+                val codec = audioCodec ?: break
+                if (n > 0) {
+                    if (audioEnabled) {
+                        val idx = codec.dequeueInputBuffer(10_000)
+                        if (idx >= 0) {
+                            codec.getInputBuffer(idx)?.apply { clear(); put(pcm, 0, n) }
+                            // pts from sample position — audio clock is the sync master
+                            val ptsUs = framesRead * 1_000_000L / SAMPLE_RATE
+                            codec.queueInputBuffer(idx, 0, n, ptsUs, 0)
+                        }
+                    }
+                    framesRead += n / 2 // 16-bit mono — clock advances even when muted
+                }
+                // drain encoder output
+                while (true) {
+                    val outIdx = codec.dequeueOutputBuffer(info, 0)
+                    when {
+                        outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                            codec.outputFormat.getByteBuffer("csd-0")?.let {
+                                aacConfig = ByteArray(it.remaining()).also(it::get)
+                            }
+                        }
+                        outIdx >= 0 -> {
+                            val buf = codec.getOutputBuffer(outIdx)
+                            if (buf != null && info.size > 0) {
+                                val frame = ByteArray(info.size).also { buf.get(it) }
+                                blocks.offer(Ebml.Block(2, info.presentationTimeUs, false, frame))
+                            }
+                            codec.releaseOutputBuffer(outIdx, false)
+                        }
+                        else -> break
+                    }
+                }
+                if (n <= 0) Thread.sleep(2)
+            }
+        }.also { it.start() }
+    }
+
+    // ═══ mux + upload ══════════════════════════════════════════════════════
+
+    private fun startMuxer() {
+        muxThread = Thread {
+            val cluster = mutableListOf<Ebml.Block>()
+            var clusterStartUs = -1L
+            var lastFlush = System.currentTimeMillis()
+            while (running || blocks.isNotEmpty()) {
+                val b = blocks.poll(100, TimeUnit.MILLISECONDS)
+                if (b != null) {
+                    if (clusterStartUs < 0) clusterStartUs = b.tsUs
+                    cluster.add(b)
+                }
+                val elapsed = System.currentTimeMillis() - lastFlush
+                val spanUs = if (cluster.isNotEmpty()) cluster.last().tsUs - clusterStartUs else 0
+                // flush on 3s span, or when audio overruns a quiet video feed
+                if (cluster.isNotEmpty() && (spanUs >= TIMESLICE_MS * 1000 || elapsed >= TIMESLICE_MS * 2)) {
+                    emitCluster(clusterStartUs, cluster.toList())
+                    cluster.clear()
+                    clusterStartUs = -1
+                    lastFlush = System.currentTimeMillis()
+                }
+            }
+            if (cluster.isNotEmpty()) emitCluster(clusterStartUs, cluster.toList())
+        }.also { it.start() }
+    }
+
+    private val pendingClusters = mutableListOf<List<Ebml.Block>>()
+
+    private fun emitCluster(startUs: Long, cluster: List<Ebml.Block>) {
+        synchronized(pendingClusters) { pendingClusters.add(cluster) }
+        io.execute {
+            try {
+                while (true) {
+                    val next = synchronized(pendingClusters) {
+                        if (pendingClusters.isEmpty()) null else pendingClusters.removeAt(0)
+                    } ?: return@execute
+                    if (seq == 0L) {
+                        // need codec privates before init goes out
+                        val s = sps; val p = pps; val a = aacConfig
+                        if (s == null || p == null || a == null) {
+                            synchronized(pendingClusters) { pendingClusters.add(0, next) }
+                            return@execute
+                        }
+                        post(Ebml.initSegment(width, height, Ebml.avcC(s, p), a, SAMPLE_RATE, 1))
+                    }
+                    post(Ebml.cluster(next.first().tsUs / 1000, next))
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "emit failed", e)
+            }
+        }
+    }
+
+    private fun post(bytes: ByteArray) {
+        val sep = if (ingestUrl.contains('?')) '&' else '?'
+        val conn = (URL("$ingestUrl${sep}seq=${seq++}").openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            doOutput = true
+            connectTimeout = 10_000
+            readTimeout = 10_000
+            setRequestProperty("Content-Type", "application/octet-stream")
+        }
+        DataOutputStream(conn.outputStream).use { it.write(bytes) }
+        val code = conn.responseCode
+        conn.disconnect()
+        if (code !in 200..299) throw IllegalStateException("ingest $code")
+    }
+
+    private fun stopInternal(delete: Boolean) {
+        running = false
+        try { cameraProvider?.unbindAll() } catch (_: Exception) {}
+        try { videoCodec?.stop(); videoCodec?.release() } catch (_: Exception) {}
+        try { audioRecord?.stop(); audioRecord?.release() } catch (_: Exception) {}
+        try { audioCodec?.stop(); audioCodec?.release() } catch (_: Exception) {}
+        videoCodec = null; audioCodec = null; audioRecord = null
+        audioThread?.join(500); muxThread?.join(2000)
+        io.execute {
+            try {
+                if (delete) {
+                    (URL(ingestUrl).openConnection() as HttpURLConnection).apply {
+                        requestMethod = "DELETE"; connectTimeout = 5000; readTimeout = 5000
+                        responseCode; disconnect()
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+        lifecycle.stop()
+    }
+}
+
+/** MethodChannel handler + PlatformView factory — registered by StreaminfraPlugin. */
+class StreamInfraChannel(context: Context, messenger: io.flutter.plugin.common.BinaryMessenger) {
+    val broadcaster = StreamInfraBroadcaster(context)
+    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+
+    init {
+        MethodChannel(messenger, "streaminfra/broadcaster")
+            .setMethodCallHandler { call: MethodCall, result: MethodChannel.Result ->
+                when (call.method) {
+                    "start" -> {
+                        val args = call.arguments as? Map<String, Any?> ?: mapOf()
+                        mainHandler.post {
+                            broadcaster.start(args) { ok, err ->
+                                if (ok) result.success(true)
+                                else result.error("start_failed", err, null)
+                            }
+                        }
+                    }
+                    "stop" -> { broadcaster.stop(); result.success(true) }
+                    "switchCamera" -> { broadcaster.switchCamera(); result.success(true) }
+                    "setAudioEnabled" -> {
+                        broadcaster.setAudioEnabled(call.arguments as? Boolean ?: true)
+                        result.success(true)
+                    }
+                    "setVideoEnabled" -> {
+                        broadcaster.setVideoEnabled(call.arguments as? Boolean ?: true)
+                        result.success(true)
+                    }
+                    "stats" -> result.success(broadcaster.stats())
+                    else -> result.notImplemented()
+                }
+            }
+    }
+
+    fun previewFactory() = object : PlatformViewFactory(StandardMessageCodec.INSTANCE) {
+        override fun create(ctx: Context, id: Int, args: Any?): PlatformView {
+            return object : PlatformView {
+                private val view = PreviewView(ctx).apply {
+                    // TextureView mode — SurfaceView renders on a separate
+                    // window layer ABOVE Flutter's UI, hiding all overlays.
+                    implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+                    // attach late — camera may already be bound
+                    broadcaster.attachPreviewSurface(this)
+                }
+                override fun getView() = view
+                override fun dispose() { broadcaster.previewView = null }
+            }
+        }
+    }
+}
