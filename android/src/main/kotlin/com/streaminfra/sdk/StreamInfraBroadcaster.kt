@@ -212,6 +212,7 @@ class StreamInfraBroadcaster(private val context: Context) {
         try {
             if (videoBaseNs < 0) videoBaseNs = image.imageInfo.timestamp
             val idx = codec.dequeueInputBuffer(0)
+            if (dbgFeed++ < 20) Log.i(TAG, "feed: in idx=$idx")
             if (idx < 0) return
             val buf = codec.getInputBuffer(idx) ?: return
             buf.clear()
@@ -224,11 +225,15 @@ class StreamInfraBroadcaster(private val context: Context) {
             val ptsUs = (image.imageInfo.timestamp - videoBaseNs) / 1000
             codec.queueInputBuffer(idx, 0, buf.remaining(), ptsUs, 0)
             drainVideo(codec)
-        } catch (_: Exception) {}
+        } catch (e: Exception) {
+            Log.e(TAG, "feedVideo", e)
+        }
     }
 
     private val videoInfo = MediaCodec.BufferInfo()
     private var dbgOut = 0
+    private var dbgFeed = 0
+    private var dbgDrain = 0
 
     /** Codec-private payload — annex-b SPS/PPS blob or an avcC record. */
     private fun parseCodecConfig(raw: ByteArray) {
@@ -266,6 +271,7 @@ class StreamInfraBroadcaster(private val context: Context) {
     private fun drainVideo(codec: MediaCodec) {
         while (true) {
             val outIdx = codec.dequeueOutputBuffer(videoInfo, 0)
+            if (dbgDrain++ < 30) Log.i(TAG, "drain: outIdx=$outIdx size=${videoInfo.size} flags=${videoInfo.flags}")
             when {
                 outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                     val of = codec.outputFormat
@@ -374,6 +380,7 @@ class StreamInfraBroadcaster(private val context: Context) {
             configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             start()
         }
+        Log.i(TAG, "video codec ready: ${width}x${height}@${fps} ${videoCodec?.name}")
     }
 
     private fun initAudio() {
