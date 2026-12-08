@@ -197,7 +197,8 @@ class StreamInfraBroadcaster(private val context: Context) {
             synchronized(this) {
                 if (videoCodec == null) {
                     try {
-                        initVideo(image.width, image.height)
+                        initVideo(image.width, image.height,
+                                  image.imageInfo.rotationDegrees)
                     } catch (e: Exception) {
                         // No usable encoder config — kill video, keep audio +
                         // the broadcast alive. Never crash the analyzer thread.
@@ -212,16 +213,10 @@ class StreamInfraBroadcaster(private val context: Context) {
         try {
             if (videoBaseNs < 0) videoBaseNs = image.imageInfo.timestamp
             val idx = codec.dequeueInputBuffer(0)
-            if (dbgFeed++ < 20) Log.i(TAG, "feed: in idx=$idx")
             if (idx < 0) return
             val buf = codec.getInputBuffer(idx) ?: return
             buf.clear()
-            // YUV_420_888 → I420 into the codec input buffer (decimated by
-            // `downscale` when the frame exceeds encoder caps)
-            val y = image.planes[0]; val u = image.planes[1]; val v = image.planes[2]
-            copyPlane(y, buf, width, height, downscale)
-            copyPlane(u, buf, width / 2, height / 2, downscale)
-            copyPlane(v, buf, width / 2, height / 2, downscale)
+            writeFrame(image, buf)
             val ptsUs = (image.imageInfo.timestamp - videoBaseNs) / 1000
             // buf.position() == bytes actually written — remaining() is the
             // leftover capacity, which queued ~0-byte inputs (encoder ate
@@ -230,6 +225,56 @@ class StreamInfraBroadcaster(private val context: Context) {
             drainVideo(codec)
         } catch (e: Exception) {
             Log.e(TAG, "feedVideo", e)
+        }
+    }
+
+    /** Source rotation (deg CW for upright), captured at codec init. */
+    private var rotationDeg = 0
+    /** Codec input layout — NV12 when the encoder offers it, else I420. */
+    private var semiPlanar = false
+
+    /** YUV_420_888 → codec buffer: decimate, rotate, and lay out chroma. */
+    private fun writeFrame(image: androidx.camera.core.ImageProxy, out: java.nio.ByteBuffer) {
+        val w = width; val h = height   // codec dims (post-rotation, post-decimate)
+        val yArr = ByteArray(w * h); val uArr = ByteArray(w * h / 4); val vArr = ByteArray(w * h / 4)
+        // read source planes at source dims, possibly decimating
+        val sw = if (rotationDeg == 90 || rotationDeg == 270) h else w
+        val sh = if (rotationDeg == 90 || rotationDeg == 270) w else h
+        planeToI420(image.planes[0], yArr, sw, sh, downscale)
+        planeToI420(image.planes[1], uArr, sw / 2, sh / 2, downscale)
+        planeToI420(image.planes[2], vArr, sw / 2, sh / 2, downscale)
+        if (rotationDeg != 0) {
+            rotatePlane(yArr, sw, sh, rotationDeg)
+            rotatePlane(uArr, sw / 2, sh / 2, rotationDeg)
+            rotatePlane(vArr, sw / 2, sh / 2, rotationDeg)
+        }
+        out.put(yArr)
+        if (semiPlanar) {
+            for (i in uArr.indices) { out.put(vArr[i]); out.put(uArr[i]) } // NV12 = V,U interleaved
+        } else {
+            out.put(uArr); out.put(vArr)
+        }
+    }
+
+    /** Plane → flat I420-style array (step >1 decimates by skipping pixels). */
+    private fun planeToI420(plane: androidx.camera.core.ImageProxy.PlaneProxy,
+                            dst: ByteArray, w: Int, h: Int, step: Int) {
+        val src = plane.buffer.duplicate()
+        val rowStride = plane.rowStride; val pixStride = plane.pixelStride
+        for (r in 0 until h) {
+            var pos = r * step * rowStride
+            var d = r * w
+            repeat(w) { dst[d++] = src.get(pos); pos += pixStride * step }
+        }
+    }
+
+    /** Rotate an w×h plane in-place by deg degrees CW (90/180/270). */
+    private fun rotatePlane(a: ByteArray, w: Int, h: Int, deg: Int) {
+        val t = a.copyOf()
+        when (deg) {
+            90  -> for (r in 0 until h) for (c in 0 until w) a[c * h + (h - 1 - r)] = t[r * w + c]
+            270 -> for (r in 0 until h) for (c in 0 until w) a[(w - 1 - c) * h + r] = t[r * w + c]
+            180 -> for (r in 0 until h) for (c in 0 until w) a[(h - 1 - r) * w + (w - 1 - c)] = t[r * w + c]
         }
     }
 
@@ -347,7 +392,23 @@ class StreamInfraBroadcaster(private val context: Context) {
             ?.videoCapabilities
     } catch (_: Exception) { null }
 
-    private fun initVideo(w: Int, h: Int) {
+    /// Color formats the AVC encoder accepts — guides the input layout.
+    private fun videoColorFormats(): List<Int>? = try {
+        MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+            .firstOrNull {
+                it.isEncoder &&
+                    it.supportedTypes.any { t -> t.equals(MediaFormat.MIMETYPE_VIDEO_AVC, true) }
+            }
+            ?.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            ?.colorFormats?.toList()
+    } catch (_: Exception) { null }
+
+    private fun initVideo(fw: Int, fh: Int, rot: Int) {
+        rotationDeg = rot
+        // 90/270 swap dims — viewers always get upright video, encoded
+        // pre-rotated so no player-side rotation metadata is needed.
+        var w = if (rot == 90 || rot == 270) fh else fw
+        var h = if (rot == 90 || rot == 270) fw else fh
         // The delivered frame may exceed what the AVC encoder accepts
         // (e.g. a 2448x2448 front-camera frame vs a 1080p-class encoder) —
         // clamp to a supported size by integer-decimating the input planes.
@@ -366,9 +427,17 @@ class StreamInfraBroadcaster(private val context: Context) {
         height = (h / s) and -2
         if (s > 1) Log.w(TAG, "frame ${w}x${h} exceeds encoder caps — decimating to ${width}x${height}")
 
+        // Prefer explicit NV12 — several encoders (Qualcomm c2.*) interpret
+        // 'flexible' as semi-planar or YV12, which swaps chroma (wrong colors).
+        val colorFmts = videoColorFormats()
+        semiPlanar = colorFmts?.contains(
+            MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar) == true
         val fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT,
-                MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
+                if (semiPlanar)
+                    MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420SemiPlanar
+                else
+                    MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
             setInteger(MediaFormat.KEY_BIT_RATE, vbps)
             setInteger(MediaFormat.KEY_FRAME_RATE, fps)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, (TIMESLICE_MS / 1000).toInt())
