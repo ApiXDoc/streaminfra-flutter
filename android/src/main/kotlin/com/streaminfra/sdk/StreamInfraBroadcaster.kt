@@ -115,6 +115,7 @@ class StreamInfraBroadcaster(private val context: Context) {
             initAudio()
             bindCamera()
             startMuxer()
+            Log.i(TAG, "started → $ingestUrl")
             cb(true, null)
         } catch (e: Exception) {
             Log.e(TAG, "start failed", e)
@@ -431,12 +432,14 @@ class StreamInfraBroadcaster(private val context: Context) {
                         // need codec privates before init goes out
                         val s = sps; val p = pps; val a = aacConfig
                         if (s == null || p == null || a == null) {
+                            Log.w(TAG, "emit deferred — sps=${s != null} pps=${p != null} aac=${a != null} queued=${pendingClusters.size}")
                             synchronized(pendingClusters) { pendingClusters.add(0, next) }
                             return@execute
                         }
                         post(Ebml.initSegment(width, height, Ebml.avcC(s, p), a, SAMPLE_RATE, 1))
                     }
                     post(Ebml.cluster(next.first().tsUs / 1000, next))
+                    Log.i(TAG, "posted seq=${seq - 1} (${pendingClusters.size} pending)")
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "emit failed", e)
