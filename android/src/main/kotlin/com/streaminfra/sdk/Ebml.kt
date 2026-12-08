@@ -172,7 +172,31 @@ object Ebml {
             } else i++
         }
         if (nalStart >= 0) nals.add(nalStart to (src.size - nalStart))
-        if (nals.isEmpty()) return src // already AVCC or unknown — pass through
+        if (nals.isEmpty()) {
+            // No start codes — try length-prefixed (AVCC) NALs: 4-byte BE
+            // length + NAL, repeated. Some encoders (e.g. c2.qti) emit this
+            // form; SPS/PPS live in-band and must still be extracted.
+            var j = 0
+            var ok = src.size >= 8
+            var s: ByteArray? = null
+            var p: ByteArray? = null
+            while (ok && j + 4 <= src.size) {
+                val l = ((src[j].toInt() and 0xff) shl 24) or
+                        ((src[j + 1].toInt() and 0xff) shl 16) or
+                        ((src[j + 2].toInt() and 0xff) shl 8) or
+                        (src[j + 3].toInt() and 0xff)
+                if (l <= 0 || j + 4 + l > src.size) { ok = false; break }
+                val t = src[j + 4].toInt() and 0x1f
+                if (t == 7 && s == null) s = src.copyOfRange(j + 4, j + 4 + l)
+                if (t == 8 && p == null) p = src.copyOfRange(j + 4, j + 4 + l)
+                j += 4 + l
+            }
+            if (ok && j == src.size) { // clean length-prefixed parse only
+                if (sps[0] == null) sps[0] = s
+                if (pps[0] == null) pps[0] = p
+            }
+            return src // already AVCC or unknown — pass through
+        }
 
         val os = ByteArrayOutputStream()
         for ((off, len) in nals) {

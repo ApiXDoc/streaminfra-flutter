@@ -234,10 +234,12 @@ class StreamInfraBroadcaster(private val context: Context) {
             val outIdx = codec.dequeueOutputBuffer(videoInfo, 0)
             when {
                 outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                    codec.outputFormat.getByteBuffer("csd-0")?.let {
+                    val of = codec.outputFormat
+                    Log.i(TAG, "video format changed: $of")
+                    of.getByteBuffer("csd-0")?.let {
                         sps = ByteArray(it.remaining()).also(it::get)
                     }
-                    codec.outputFormat.getByteBuffer("csd-1")?.let {
+                    of.getByteBuffer("csd-1")?.let {
                         pps = ByteArray(it.remaining()).also(it::get)
                     }
                 }
@@ -318,6 +320,10 @@ class StreamInfraBroadcaster(private val context: Context) {
             setInteger(MediaFormat.KEY_BIT_RATE, vbps)
             setInteger(MediaFormat.KEY_FRAME_RATE, fps)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, (TIMESLICE_MS / 1000).toInt())
+            // Ask the codec to embed SPS/PPS in-band on each IDR — several
+            // encoders (e.g. c2.qti) never surface csd-0/csd-1 via
+            // FORMAT_CHANGED, leaving no other way to build the init segment.
+            runCatching { setInteger(MediaFormat.KEY_PREPEND_HEADER_TO_SYNC_FRAMES, 1) }
         }
         // Synchronous mode — feedVideo queues YUV input and drains output
         // itself (async callback + dequeueInputBuffer is illegal).
@@ -421,7 +427,12 @@ class StreamInfraBroadcaster(private val context: Context) {
     private val pendingClusters = mutableListOf<List<Ebml.Block>>()
 
     private fun emitCluster(startUs: Long, cluster: List<Ebml.Block>) {
-        synchronized(pendingClusters) { pendingClusters.add(cluster) }
+        synchronized(pendingClusters) {
+            // Cap the backlog — a stalled init (missing codec headers) must
+            // not grow memory unboundedly.
+            while (pendingClusters.size >= 120) pendingClusters.removeAt(0)
+            pendingClusters.add(cluster)
+        }
         io.execute {
             try {
                 while (true) {
