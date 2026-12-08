@@ -32,9 +32,19 @@ class _StreamInfraVideoViewState extends State<StreamInfraVideoView> {
   bool _disposed = false;
   bool _everPlayed = false;
 
+  // media_kit throws "ensureInitialized must be called" if the host app
+  // didn't init it — self-initialize so the widget works standalone.
+  static bool _mediaKitReady = false;
+  static void _ensureMediaKit() {
+    if (_mediaKitReady) return;
+    _mediaKitReady = true;
+    MediaKit.ensureInitialized();
+  }
+
   @override
   void initState() {
     super.initState();
+    _ensureMediaKit();
     _player = Player();
     _controller = VideoController(_player);
     _subs.addAll([
