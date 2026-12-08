@@ -13,7 +13,7 @@ class StreaminfraPlugin : FlutterPlugin {
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         val ch = StreamInfraChannel(binding.applicationContext, binding.binaryMessenger)
         channel = ch
-        binding.platformViewsController.registry
+        binding.platformViewRegistry
             .registerViewFactory("streaminfra_preview", ch.previewFactory())
     }
 
