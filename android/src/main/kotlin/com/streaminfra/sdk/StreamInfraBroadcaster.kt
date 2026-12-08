@@ -104,7 +104,7 @@ class StreamInfraBroadcaster(private val context: Context) {
         vbps = (args["videoBps"] as? Number)?.toInt() ?: 2_500_000
         abps = (args["audioBps"] as? Number)?.toInt() ?: 96_000
         front = (args["front"] as? Boolean) ?: true
-        seq = 0; sps = null; pps = null; aacConfig = null
+        seq = 0; sps = null; pps = null; aacConfig = null; initRepost = 0
         videoDead = false; downscale = 1; videoBaseNs = -1
         blocks.clear()
         lifecycle.start()
@@ -250,7 +250,7 @@ class StreamInfraBroadcaster(private val context: Context) {
         }
         out.put(yArr)
         if (semiPlanar) {
-            for (i in uArr.indices) { out.put(vArr[i]); out.put(uArr[i]) } // NV12 = V,U interleaved
+            for (i in uArr.indices) { out.put(uArr[i]); out.put(vArr[i]) } // NV12 = CbCr = U,V interleaved
         } else {
             out.put(uArr); out.put(vArr)
         }
@@ -540,6 +540,14 @@ class StreamInfraBroadcaster(private val context: Context) {
                     cluster.clear()
                     clusterStartUs = -1
                     lastFlush = System.currentTimeMillis()
+                    // Force the next frame to be an IDR — every posted cluster
+                    // then starts with a keyframe, so the DO's resume scan
+                    // always finds a valid join point (no black-screen stalls).
+                    try {
+                        videoCodec?.setParameters(android.os.Bundle().apply {
+                            putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+                        })
+                    } catch (_: Exception) {}
                 }
             }
             if (cluster.isNotEmpty()) emitCluster(clusterStartUs, cluster.toList())
@@ -573,6 +581,19 @@ class StreamInfraBroadcaster(private val context: Context) {
                     }
                     post(Ebml.cluster(next.first().tsUs / 1000, next))
                     Log.i(TAG, "posted seq=${seq - 1} (${pendingClusters.size} pending)")
+                    // Re-send the init segment every ~5 clusters (~15s) as
+                    // seq=0 — the DO stores a skipped EBML chunk when its
+                    // init was lost (eviction, endStream, etc), so this
+                    // self-heals a degraded stream without disturbing seq.
+                    if (++initRepost >= 5) {
+                        initRepost = 0
+                        val s2 = sps; val p2 = pps; val a2 = aacConfig
+                        if (s2 != null && p2 != null && a2 != null) {
+                            try {
+                                post(Ebml.initSegment(width, height, Ebml.avcC(s2, p2), a2, SAMPLE_RATE, 1), 0L)
+                            } catch (_: Exception) {}
+                        }
+                    }
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "emit failed", e)
@@ -580,9 +601,11 @@ class StreamInfraBroadcaster(private val context: Context) {
         }
     }
 
-    private fun post(bytes: ByteArray) {
+    private var initRepost = 0
+
+    private fun post(bytes: ByteArray, seqOverride: Long? = null) {
         val sep = if (ingestUrl.contains('?')) '&' else '?'
-        val conn = (URL("$ingestUrl${sep}seq=${seq++}").openConnection() as HttpURLConnection).apply {
+        val conn = (URL("$ingestUrl${sep}seq=${seqOverride ?: seq++}").openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             doOutput = true
             connectTimeout = 10_000
