@@ -74,7 +74,7 @@ class StreamInfraBroadcaster(private val context: Context) {
     private var audioCodec: MediaCodec? = null
     private var audioRecord: AudioRecord? = null
     private val io = Executors.newSingleThreadExecutor()
-    private val captureExec = Executors.newFixedThreadPool(2)
+    private val captureExec = Executors.newSingleThreadExecutor()
 
     // mux queue: (track, ptsUs, keyframe, avccPayload)
     private val blocks = ArrayBlockingQueue<Ebml.Block>(4096)
@@ -223,7 +223,10 @@ class StreamInfraBroadcaster(private val context: Context) {
             copyPlane(u, buf, width / 2, height / 2, downscale)
             copyPlane(v, buf, width / 2, height / 2, downscale)
             val ptsUs = (image.imageInfo.timestamp - videoBaseNs) / 1000
-            codec.queueInputBuffer(idx, 0, buf.remaining(), ptsUs, 0)
+            // buf.position() == bytes actually written — remaining() is the
+            // leftover capacity, which queued ~0-byte inputs (encoder ate
+            // them silently and never produced output).
+            codec.queueInputBuffer(idx, 0, buf.position(), ptsUs, 0)
             drainVideo(codec)
         } catch (e: Exception) {
             Log.e(TAG, "feedVideo", e)
