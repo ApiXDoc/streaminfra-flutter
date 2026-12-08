@@ -6,12 +6,15 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
+import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.media.MediaRecorder
 import android.util.Log
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.lifecycle.Lifecycle
@@ -102,6 +105,7 @@ class StreamInfraBroadcaster(private val context: Context) {
         abps = (args["audioBps"] as? Number)?.toInt() ?: 96_000
         front = (args["front"] as? Boolean) ?: true
         seq = 0; sps = null; pps = null; aacConfig = null
+        videoDead = false; downscale = 1; videoBaseNs = -1
         blocks.clear()
         lifecycle.start()
         running = true
@@ -158,7 +162,14 @@ class StreamInfraBroadcaster(private val context: Context) {
 
         val analysis = ImageAnalysis.Builder()
             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-            .setTargetResolution(android.util.Size(width, height))
+            // Prefer the closest size at/below the target — setTargetResolution's
+            // default rule prefers higher and can pick e.g. 2448x2448, which
+            // overflows the encoder caps (see initVideo's decimation guard).
+            .setResolutionSelector(ResolutionSelector.Builder()
+                .setResolutionStrategy(ResolutionStrategy(
+                    android.util.Size(width, height),
+                    ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER))
+                .build())
             .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
             .build()
         analysis.setAnalyzer(captureExec) { image ->
@@ -174,13 +185,26 @@ class StreamInfraBroadcaster(private val context: Context) {
     }
 
     @Volatile private var videoBaseNs = -1L
+    @Volatile private var videoDead = false
+    private var downscale = 1
 
     private fun feedVideo(image: androidx.camera.core.ImageProxy) {
+        if (videoDead) return
         // CameraX picks the closest supported size — configure the codec to
         // the frame's actual resolution, lazily on first frame.
         if (videoCodec == null) {
             synchronized(this) {
-                if (videoCodec == null) initVideo(image.width, image.height)
+                if (videoCodec == null) {
+                    try {
+                        initVideo(image.width, image.height)
+                    } catch (e: Exception) {
+                        // No usable encoder config — kill video, keep audio +
+                        // the broadcast alive. Never crash the analyzer thread.
+                        Log.e(TAG, "video encoder init failed", e)
+                        videoDead = true
+                        return
+                    }
+                }
             }
         }
         val codec = videoCodec ?: return
@@ -190,11 +214,12 @@ class StreamInfraBroadcaster(private val context: Context) {
             if (idx < 0) return
             val buf = codec.getInputBuffer(idx) ?: return
             buf.clear()
-            // YUV_420_888 → I420 into the codec input buffer
+            // YUV_420_888 → I420 into the codec input buffer (decimated by
+            // `downscale` when the frame exceeds encoder caps)
             val y = image.planes[0]; val u = image.planes[1]; val v = image.planes[2]
-            copyPlane(y, buf, width, height)
-            copyPlane(u, buf, width / 2, height / 2)
-            copyPlane(v, buf, width / 2, height / 2)
+            copyPlane(y, buf, width, height, downscale)
+            copyPlane(u, buf, width / 2, height / 2, downscale)
+            copyPlane(v, buf, width / 2, height / 2, downscale)
             val ptsUs = (image.imageInfo.timestamp - videoBaseNs) / 1000
             codec.queueInputBuffer(idx, 0, buf.remaining(), ptsUs, 0)
             drainVideo(codec)
@@ -235,10 +260,10 @@ class StreamInfraBroadcaster(private val context: Context) {
     }
 
     private fun copyPlane(plane: androidx.camera.core.ImageProxy.PlaneProxy,
-                          out: ByteBuffer, w: Int, h: Int) {
+                          out: ByteBuffer, w: Int, h: Int, step: Int = 1) {
         val src = plane.buffer.duplicate()
         val rowStride = plane.rowStride; val pixStride = plane.pixelStride
-        if (pixStride == 1) {
+        if (pixStride == 1 && step == 1) {
             val row = ByteArray(rowStride.coerceAtMost(8192))
             for (r in 0 until h) {
                 src.position(r * rowStride)
@@ -246,19 +271,47 @@ class StreamInfraBroadcaster(private val context: Context) {
                 out.put(row, 0, w)
             }
         } else {
-            // semi-planar UV — deinterleave (pixel-strided read)
+            // semi-planar UV (pixStride>1) or decimated (step>1) — strided read
             for (r in 0 until h) {
-                var pos = r * rowStride
-                repeat(w) { out.put(src.get(pos)); pos += pixStride }
+                var pos = r * step * rowStride
+                repeat(w) { out.put(src.get(pos)); pos += pixStride * step }
             }
         }
     }
 
     // ═══ encoders ══════════════════════════════════════════════════════════
 
+    /// Encoder's supported-size table — null if the device won't report it.
+    private fun videoCaps(): MediaCodecInfo.VideoCapabilities? = try {
+        MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+            .firstOrNull {
+                it.isEncoder &&
+                    it.supportedTypes.any { t -> t.equals(MediaFormat.MIMETYPE_VIDEO_AVC, true) }
+            }
+            ?.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            ?.videoCapabilities
+    } catch (_: Exception) { null }
+
     private fun initVideo(w: Int, h: Int) {
-        width = w; height = h
-        val fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
+        // The delivered frame may exceed what the AVC encoder accepts
+        // (e.g. a 2448x2448 front-camera frame vs a 1080p-class encoder) —
+        // clamp to a supported size by integer-decimating the input planes.
+        // Aspect ratio is preserved; viewers just get fewer pixels.
+        val caps = videoCaps()
+        var s = 1
+        while (s < 8 && caps != null &&
+               !caps.isSizeSupported((w / s) and -2, (h / s) and -2)) {
+            s++
+        }
+        if (caps == null) {  // no caps info — assume a 1080p-class encoder
+            while (s < 8 && (w / s > 1920 || h / s > 1920)) s++
+        }
+        downscale = s
+        width = (w / s) and -2   // H.264 4:2:0 needs even dims
+        height = (h / s) and -2
+        if (s > 1) Log.w(TAG, "frame ${w}x${h} exceeds encoder caps — decimating to ${width}x${height}")
+
+        val fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT,
                 MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
             setInteger(MediaFormat.KEY_BIT_RATE, vbps)
