@@ -228,6 +228,40 @@ class StreamInfraBroadcaster(private val context: Context) {
     }
 
     private val videoInfo = MediaCodec.BufferInfo()
+    private var dbgOut = 0
+
+    /** Codec-private payload — annex-b SPS/PPS blob or an avcC record. */
+    private fun parseCodecConfig(raw: ByteArray) {
+        Log.i(TAG, "codec config ${raw.size}B head=${raw.take(12).joinToString(" ") { "%02x".format(it) }}")
+        val s = arrayOfNulls<ByteArray>(1); val p = arrayOfNulls<ByteArray>(1)
+        Ebml.annexBToAvcc(raw, s, p)
+        if (s[0] != null || p[0] != null) {
+            s[0]?.let { sps = it }; p[0]?.let { pps = it }
+            return
+        }
+        // avcC record: 01 prof compat lvl | FF|numSPS | [len16 + sps]* | numPPS | [len16 + pps]*
+        if (raw.size >= 8 && raw[0].toInt() == 1) {
+            var i = 5
+            val numSps = raw[4].toInt() and 0x1f
+            repeat(numSps) {
+                if (i + 2 <= raw.size) {
+                    val l = ((raw[i].toInt() and 0xff) shl 8) or (raw[i + 1].toInt() and 0xff)
+                    if (i + 2 + l <= raw.size && sps == null) sps = raw.copyOfRange(i + 2, i + 2 + l)
+                    i += 2 + l
+                }
+            }
+            if (i < raw.size) {
+                val numPps = raw[i].toInt() and 0xff; i++
+                repeat(numPps) {
+                    if (i + 2 <= raw.size) {
+                        val l = ((raw[i].toInt() and 0xff) shl 8) or (raw[i + 1].toInt() and 0xff)
+                        if (i + 2 + l <= raw.size && pps == null) pps = raw.copyOfRange(i + 2, i + 2 + l)
+                        i += 2 + l
+                    }
+                }
+            }
+        }
+    }
 
     private fun drainVideo(codec: MediaCodec) {
         while (true) {
@@ -247,12 +281,21 @@ class StreamInfraBroadcaster(private val context: Context) {
                     val buf = codec.getOutputBuffer(outIdx)
                     if (buf != null && videoInfo.size > 0) {
                         val raw = ByteArray(videoInfo.size).also { buf.get(it) }
-                        val spsArr = arrayOfNulls<ByteArray>(1); val ppsArr = arrayOfNulls<ByteArray>(1)
-                        val avcc = Ebml.annexBToAvcc(raw, spsArr, ppsArr)
-                        spsArr[0]?.let { sps = it }; ppsArr[0]?.let { pps = it }
-                        if (avcc.isNotEmpty()) {
-                            blocks.offer(Ebml.Block(1, videoInfo.presentationTimeUs,
-                                (videoInfo.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0, avcc))
+                        if (videoInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
+                            // Codec-private blob (avcC record or annex-b
+                            // SPS/PPS) — c2 codecs deliver headers this way
+                            // instead of csd-0/csd-1 on FORMAT_CHANGED.
+                            parseCodecConfig(raw)
+                        } else {
+                            val spsArr = arrayOfNulls<ByteArray>(1); val ppsArr = arrayOfNulls<ByteArray>(1)
+                            val avcc = Ebml.annexBToAvcc(raw, spsArr, ppsArr)
+                            spsArr[0]?.let { sps = it }; ppsArr[0]?.let { pps = it }
+                            if (avcc.isNotEmpty()) {
+                                blocks.offer(Ebml.Block(1, videoInfo.presentationTimeUs,
+                                    (videoInfo.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0, avcc))
+                            }
+                            if (dbgOut++ < 5)
+                                Log.i(TAG, "out frame ${raw.size}B flags=${videoInfo.flags} sps=${sps != null} head=${raw.take(6).joinToString(" ") { "%02x".format(it) }}")
                         }
                     }
                     codec.releaseOutputBuffer(outIdx, false)
